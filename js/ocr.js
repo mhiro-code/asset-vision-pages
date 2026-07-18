@@ -4,7 +4,8 @@
 // flows can share one focused module without keeping OCR logic in app.js.
 window.AssetVisionOcr = (() => {
   const OCR_TIMEOUT_MS = 20000;
-  const SAISON_NUMERIC_WHITELIST = "0123456789,/";
+  const SAISON_AMOUNT_WHITELIST = "0123456789,";
+  const SAISON_DATE_WHITELIST = "0123456789/";
   const MAX_CANVAS_PIXELS = 4000000;
   const MAX_CANVAS_EDGE = 4096;
   const ALLOWED_LANGUAGE_MODES = new Set(["jpn", "jpn+eng"]);
@@ -108,8 +109,23 @@ window.AssetVisionOcr = (() => {
 
   function extractSaisonNumericAmount(text) {
     const normalized = normalizeOcrText(text);
-    const matched = normalized.match(/\d{1,3}(?:\s*,\s*\d{3})+|\d{5,}/);
-    return matched ? parseAmountInput(matched[0]) : null;
+    const numericLines = normalized.split(/\n+/).map(line => line.trim()).filter(line => /\d/.test(line));
+    if (numericLines.length !== 1) return null;
+    const line = numericLines[0];
+    if (!/^[\d, \t　]+$/.test(line)) return null;
+    const digits = line.replace(/[, \t　]/g, "");
+    return /^\d{5,}$/.test(digits) ? parseAmountInput(digits) : null;
+  }
+
+  function selectSaisonNumericAmount(texts) {
+    const amounts = [...new Set((texts || []).map(extractSaisonNumericAmount).filter(Number.isFinite))];
+    if (!amounts.length) return null;
+    if (amounts.length === 1) return amounts[0];
+    const digitStrings = amounts.map(amount => String(Math.trunc(Math.abs(amount))));
+    const longestLength = Math.max(...digitStrings.map(value => value.length));
+    const longest = digitStrings.filter(value => value.length === longestLength);
+    if (longest.length !== 1) return null;
+    return digitStrings.every(value => value === longest[0] || longest[0].endsWith(value)) ? Number(longest[0]) : null;
   }
 
   function inferSaisonBaseDate(text, now = new Date()) {
@@ -172,7 +188,10 @@ window.AssetVisionOcr = (() => {
       throw new OcrError("ENGINE");
     }
     context.imageSmoothingEnabled = false;
-    context.drawImage(image, sourceRegion.x, sourceRegion.y, sourceRegion.width, sourceRegion.height, 0, 0, width, height);
+    const padding = Math.max(4, Math.min(24, Math.floor(width * 0.05), Math.floor(height * 0.2)));
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, sourceRegion.x, sourceRegion.y, sourceRegion.width, sourceRegion.height, padding, padding, width - padding * 2, height - padding * 2);
     return canvas;
   }
 
@@ -238,12 +257,13 @@ window.AssetVisionOcr = (() => {
   }
 
   function classifyWorkerFailure(error, failureStage = "WORKER_INIT") {
+    const errorName = String(error?.name || "").toLowerCase();
     const details = [error?.name, error?.code, error?.message, typeof error === "string" ? error : ""]
       .filter(Boolean)
       .join(" ")
       .toLowerCase();
-    if (/securityerror|content security|violates? .*policy|refused to (?:load|execute)|worker .*blocked/.test(details)) return "WORKER_SECURITY";
-    if (/networkerror|failed to fetch|importscripts|loading .*worker|404|mime|not found/.test(details)) return "WORKER_LOAD";
+    if (errorName === "securityerror" || /content security policy|violates? .*policy|worker-src|blocked by csp/.test(details)) return "WORKER_SECURITY";
+    if (/networkerror|failed to fetch|importscripts|loading .*worker|refused to (?:load|execute)|err_blocked_by_client|404|mime|not found/.test(details)) return "WORKER_LOAD";
     if (/out of memory|cannot enlarge memory|allocation failed|memory access|rangeerror/.test(details)) return "WORKER_MEMORY";
     if (/webassembly|\bwasm\b|compileerror|linkerror|instantiate/.test(details)) return "WORKER_WASM";
     return publicErrorCode({code: failureStage}, "WORKER_INIT");
@@ -414,14 +434,34 @@ window.AssetVisionOcr = (() => {
             saisonCanvases = await Promise.race([canvasPromise, timeout.promise]);
             if (requestVersion !== executionVersion) return {status: "stale", baseDate: null, amount: null};
             if (typeof worker.setParameters === "function") await Promise.race([worker.setParameters({
-              tessedit_char_whitelist: SAISON_NUMERIC_WHITELIST,
+              tessedit_char_whitelist: SAISON_AMOUNT_WHITELIST,
               tessedit_pageseg_mode: "7"
             }), timeout.promise]);
+            const amountTexts = [];
             const amountResult = await Promise.race([worker.recognize(saisonCanvases.amountCanvas), timeout.promise]);
             if (requestVersion !== executionVersion) return {status: "stale", baseDate: null, amount: null};
+            amountTexts.push(amountResult?.data?.text || "");
+            const firstAmount = extractSaisonNumericAmount(amountTexts[0]);
+            if (firstAmount === null || String(Math.trunc(Math.abs(firstAmount))).length <= 6) {
+              if (typeof worker.setParameters === "function") await Promise.race([worker.setParameters({
+                tessedit_char_whitelist: SAISON_AMOUNT_WHITELIST,
+                tessedit_pageseg_mode: "13"
+              }), timeout.promise]);
+              const fallbackAmountResult = await Promise.race([worker.recognize(saisonCanvases.amountCanvas), timeout.promise]);
+              if (requestVersion !== executionVersion) return {status: "stale", baseDate: null, amount: null};
+              amountTexts.push(fallbackAmountResult?.data?.text || "");
+              if (typeof worker.setParameters === "function") await Promise.race([worker.setParameters({
+                tessedit_char_whitelist: SAISON_AMOUNT_WHITELIST,
+                tessedit_pageseg_mode: "7"
+              }), timeout.promise]);
+            }
+            if (typeof worker.setParameters === "function") await Promise.race([worker.setParameters({
+              tessedit_char_whitelist: SAISON_DATE_WHITELIST,
+              tessedit_pageseg_mode: "7"
+            }), timeout.promise]);
             const dateResult = await Promise.race([worker.recognize(saisonCanvases.dateCanvas), timeout.promise]);
             if (requestVersion !== executionVersion) return {status: "stale", baseDate: null, amount: null};
-            const amount = extractSaisonNumericAmount(amountResult?.data?.text || "");
+            const amount = selectSaisonNumericAmount(amountTexts);
             const date = inferSaisonBaseDate(dateResult?.data?.text || "");
             return {
               status: date.baseDate !== null || amount !== null ? "candidate" : "no_candidate",
@@ -479,6 +519,7 @@ window.AssetVisionOcr = (() => {
     extractSbiAmount,
     extractSaisonAmount,
     extractSaisonNumericAmount,
+    selectSaisonNumericAmount,
     inferSaisonBaseDate,
     saisonFieldRegions,
     normalizedRegionToPixels,
