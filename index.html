@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ja">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"><title>Asset Vision</title><link rel="stylesheet" href="./style.css"></head>
+<body>
+<a class="skipLink" href="#main">本文へ移動</a>
+<header><h1>Asset Vision</h1><div class="subtitle" id="appVer">読み込み中...</div><div class="fixtureNotice">架空データによるE2隔離画面です。実残高・実画像は使用していません。</div></header>
+<main id="main" tabindex="-1">
+<section class="cards" id="summary"></section>
+<section class="card section" aria-labelledby="accountsTitle"><h2 id="accountsTitle">口座ごとの最新観測</h2><div class="tableWrap" id="channelTable"></div></section>
+<section class="card section" aria-labelledby="chartTitle"><h2 id="chartTitle">資産推移</h2><div class="toolbar"><label for="channelSelect">口座</label><select id="channelSelect"></select><button data-range="1M">1か月</button><button data-range="3M">3か月</button><button data-range="6M">半年</button><button data-range="1Y">1年</button><button data-range="all">全期間</button></div><div class="chartBox" id="chart"></div><div class="chartStatus" id="chartStatus" aria-live="polite"></div><div class="tableWrap" id="chartDataTable"></div></section>
+<section class="card section" aria-labelledby="importHeading"><h2 id="importHeading">日次データ取込</h2>
+  <div class="dailyTabs" role="tablist" aria-label="取込先"><button id="importTabSbi" class="dailyTab importProfileTab active" role="tab" type="button" data-import-profile="sbiIdeco" aria-controls="sbiImport" aria-selected="true" tabindex="0">SBI iDeCo</button><button id="importTabNisa" class="dailyTab importProfileTab" role="tab" type="button" data-import-profile="saisonNisa" aria-controls="sbiImport" aria-selected="false" tabindex="-1">セゾンNISA</button><button id="importTabRakuten" class="dailyTab importProfileTab" role="tab" type="button" data-import-profile="rakuten" aria-controls="sbiImport" aria-selected="false" tabindex="-1">楽天証券</button></div>
+  <div class="sbiImport" id="sbiImport" role="tabpanel" aria-labelledby="importTabSbi" tabindex="0">
+    <h3 id="importTitle">SBI iDeCo取込</h3>
+    <p class="message" id="ocrAvailabilityNotice">Phase 2隔離試験では同一originの端末内OCRを使えます。外部送信は行いません。候補は未確認のため、基準日と金額を別々に画像と照合してから保存してください。OCR失敗時は手入力が正式な保存手順です。</p>
+
+    <section class="sbiBlock sbiImageBlock">
+      <div class="sbiBlockHeader">
+        <div class="sbiBlockTitle">画像</div>
+        <div class="imageActions" id="sbiImageActions" hidden>
+          <span class="ocrState" id="sbiOcrState"></span>
+          <button type="button" id="sbiChangeImageBtn">画像を変更</button>
+          <label>言語<select id="sbiOcrLanguageMode"><option value="jpn" selected>日本語</option><option value="jpn+eng">日本語＋英語（比較）</option></select></label>
+          <button type="button" id="sbiRerunOcrBtn" disabled>OCRを再実行</button>
+        </div>
+      </div>
+      <div class="sbiImageArea" id="sbiImageArea">
+        <div class="dropZone" id="sbiDropZone" tabindex="0">
+          <div class="dropTitle" id="importPasteMessage">SBI iDeCoのスクショを貼り付け</div>
+          <div class="small">または画像を選択</div>
+          <input type="file" id="sbiImageInput" accept="image/*" hidden>
+          <button type="button" id="sbiSelectImageBtn">画像を選択</button>
+        </div>
+        <div class="previewWrap" id="sbiPreviewWrap" hidden>
+          <div class="previewStage">
+            <img id="sbiPreview" alt="スクリーンショットプレビュー">
+            <div class="regionSelectionLayer" id="sbiRegionSelectionLayer" aria-label="セゾンNISA OCR読取範囲">
+              <div class="ocrRegion amountRegion" id="sbiAmountRegion" tabindex="0" hidden aria-label="評価額の読取範囲。矢印キーで移動、Shiftと矢印キーで大きさを変更、Deleteで解除"></div>
+              <div class="ocrRegion dateRegion" id="sbiDateRegion" tabindex="0" hidden aria-label="基準日の読取範囲。矢印キーで移動、Shiftと矢印キーで大きさを変更、Deleteで解除"></div>
+              <div class="regionDraft" id="sbiRegionDraft" hidden></div>
+            </div>
+          </div>
+        </div>
+        <div class="regionTools" id="sbiRegionTools" hidden>
+          <p class="small" id="sbiRegionInstruction">評価額と基準日が書かれた範囲を順に指定してください。指定中は画像上をドラッグします。</p>
+          <div class="actionRow">
+            <button type="button" id="sbiSelectAmountRegionBtn">評価額範囲を指定</button>
+            <button type="button" id="sbiSelectDateRegionBtn">基準日範囲を指定</button>
+            <button type="button" id="sbiResetRegionsBtn">2つの範囲をリセット</button>
+          </div>
+          <p class="regionLegend"><span class="amountLegend">評価額</span><span class="dateLegend">基準日</span></p>
+          <p class="small">キーボードでは各指定ボタンをEnterで押すと初期枠を作成できます。枠にフォーカスし、矢印キーで移動、Shift＋矢印キーで大きさを調整します。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="sbiBlock readResultPanel">
+      <div class="sbiBlockTitle">読取結果・保存内容</div>
+      <p class="small">OCR候補は自動保存されません。OCRが使えない場合も、手入力が正式な保存手順です。</p>
+      <div class="formGrid readResultGrid">
+        <label><span>評価基準日</span><input type="date" id="sbiDate" aria-describedby="sbiDateHelp sbiDateError" aria-errormessage="sbiDateError"><small class="fieldHelp" id="sbiDateHelp">画像に記載された日付。確認日時ではありません。</small><span class="fieldError" id="sbiDateError"></span></label>
+        <div class="fixedField"><span>資産グループ</span><b id="importAssetGroupLabel">iDeCo（固定）</b></div>
+        <label><span>評価額（円）</span><input type="text" id="sbiAmount" inputmode="numeric" autocomplete="off" aria-describedby="sbiAmountHelp sbiAmountError" aria-errormessage="sbiAmountError"><small class="fieldHelp" id="sbiAmountHelp">0円は有効。未観測は空欄のまま保存しません。</small><span class="fieldError" id="sbiAmountError"></span></label>
+      </div>
+      <div class="confirmChecks"><label><input type="checkbox" id="sbiDateConfirmed"> 基準日を画像と照合しました</label><label><input type="checkbox" id="sbiAmountConfirmed"> 金額を画像と照合しました</label></div>
+      <div class="message" id="sbiMessage" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="sbiBlock savePanel">
+      <div class="saveState"><b id="sbiSaveState">確認待ち・保存不可</b><span id="sbiNextAction">次の操作：画像と入力内容を確認</span></div><button type="button" class="primaryBtn saveBtn" id="sbiSaveBtn" disabled>確認が必要です</button>
+    </section>
+    <details class="testTools"><summary>架空データ試験</summary><div class="actionRow"><button type="button" id="loadFixtureBtn">架空の確認候補を読込</button><button type="button" id="lowConfidenceBtn">低信頼候補</button><button type="button" id="failSaveBtn">次の保存を失敗</button><button type="button" id="resetImportBtn">取込をリセット</button></div><p class="small">合成・匿名データだけで、候補確認と失敗復帰を試験します。</p></details>
+  </div>
+</section>
+<section class="card section"><h2>日次データ</h2><div class="tableWrap" id="dataTable"></div></section>
+</main>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="modalBackdrop" id="modalBackdrop"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div class="modalHeader"><div class="modalTitle" id="modalTitle"></div><button class="closeBtn" id="modalCloseBtn" type="button" aria-label="閉じる">×</button></div><div class="modalBody" id="modalBody"></div></div></div>
+<script src="./db.js"></script><script src="./js/common.js"></script><script src="./vendor/tesseract/tesseract.min.js"></script><script src="./js/ocr.js"></script><script src="./js/storage.js"></script><script src="./js/chart.js"></script><script src="./js/modal.js"></script><script src="./js/import.js"></script><script src="./js/dashboard.js"></script><script src="./js/detail.js"></script><script src="./js/app-init.js"></script><script src="./app.js"></script>
+</body></html>
