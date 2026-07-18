@@ -177,7 +177,8 @@ async function runImportOcr(){
     if(version!==imageRequestVersion||source!==imageDataUrl||candidate.status==="stale")return false;
     if(candidate.status!=="candidate"){
       invalidateImageRequest("OCR候補なし");
-      if(isSaison())clearRegionMemory();
+      clearForm();
+      renderSaisonRegions();
       message("OCR候補を抽出できませんでした。画像を見ながら手入力してください。手入力が正式な保存手順です。","bad");
       applyState("review_required");
       return false;
@@ -191,7 +192,8 @@ async function runImportOcr(){
     if(version!==imageRequestVersion||source!==imageDataUrl)return false;
     const code=publicErrorCode?.(error)||"UNKNOWN";
     invalidateImageRequest(`OCR停止（${code}）`);
-    if(isSaison())clearRegionMemory();
+    clearForm();
+    renderSaisonRegions();
     message(`OCRを完了できませんでした（${code}）。画像を見ながら手入力してください。手入力が正式な保存手順です。`,"bad");
     applyState("review_required");
     return false;

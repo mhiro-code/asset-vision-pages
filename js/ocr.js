@@ -8,7 +8,8 @@ window.AssetVisionOcr = (() => {
   const MAX_CANVAS_PIXELS = 4000000;
   const MAX_CANVAS_EDGE = 4096;
   const ALLOWED_LANGUAGE_MODES = new Set(["jpn", "jpn+eng"]);
-  const PUBLIC_ERROR_CODES = new Set(["TIMEOUT", "ENGINE", "WORKER_INIT", "CORE", "LANGUAGE", "RECOGNIZE", "UNKNOWN"]);
+  const PUBLIC_ERROR_CODES = new Set(["TIMEOUT", "ENGINE", "WORKER_INIT", "WORKER_SECURITY", "WORKER_LOAD", "WORKER_WASM", "WORKER_MEMORY", "CORE", "LANGUAGE", "RECOGNIZE", "UNKNOWN"]);
+  const RETRYABLE_WORKER_CODES = new Set(["WORKER_INIT", "WORKER_LOAD"]);
   let executionVersion = 0;
   let serialExecution = Promise.resolve();
   let activeWorker = null;
@@ -236,6 +237,96 @@ window.AssetVisionOcr = (() => {
     return PUBLIC_ERROR_CODES.has(fallback) ? fallback : "UNKNOWN";
   }
 
+  function classifyWorkerFailure(error, failureStage = "WORKER_INIT") {
+    const details = [error?.name, error?.code, error?.message, typeof error === "string" ? error : ""]
+      .filter(Boolean)
+      .join(" ")
+      .toLowerCase();
+    if (/securityerror|content security|violates? .*policy|refused to (?:load|execute)|worker .*blocked/.test(details)) return "WORKER_SECURITY";
+    if (/networkerror|failed to fetch|importscripts|loading .*worker|404|mime|not found/.test(details)) return "WORKER_LOAD";
+    if (/out of memory|cannot enlarge memory|allocation failed|memory access|rangeerror/.test(details)) return "WORKER_MEMORY";
+    if (/webassembly|\bwasm\b|compileerror|linkerror|instantiate/.test(details)) return "WORKER_WASM";
+    return publicErrorCode({code: failureStage}, "WORKER_INIT");
+  }
+
+  function startTrackedWorker(languages, options) {
+    const NativeWorker = window.Worker;
+    let spawnedWorker = null;
+    let terminated = false;
+    let TrackingWorker = null;
+    if (typeof NativeWorker === "function") {
+      TrackingWorker = function(...args) {
+        spawnedWorker = Reflect.construct(NativeWorker, args);
+        return spawnedWorker;
+      };
+      try {
+        Object.setPrototypeOf(TrackingWorker, NativeWorker);
+        TrackingWorker.prototype = NativeWorker.prototype;
+        window.Worker = TrackingWorker;
+      } catch {
+        TrackingWorker = null;
+      }
+    }
+    let promise;
+    try {
+      promise = Promise.resolve(window.Tesseract.createWorker(languages, 1, options));
+    } catch (error) {
+      promise = Promise.reject(error);
+    } finally {
+      if (TrackingWorker && window.Worker === TrackingWorker) window.Worker = NativeWorker;
+    }
+    return {
+      promise,
+      hasWorker: () => Boolean(spawnedWorker),
+      stop: () => {
+        if (!spawnedWorker) return false;
+        if (!terminated) {
+          try { spawnedWorker.terminate(); terminated = true; } catch { return false; }
+        }
+        return terminated;
+      }
+    };
+  }
+
+  async function createWorkerWithRetry(languages, paths, {reportFailure = () => {}, reportAttempt = () => {}} = {}) {
+    let lastError = new OcrError("WORKER_INIT");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let failureStage = "WORKER_INIT";
+      let handlerFailureCode = null;
+      let rejectHandlerFailure;
+      const handlerFailure = new Promise((_, reject) => { rejectHandlerFailure = reject; });
+      let control = null;
+      try {
+        control = startTrackedWorker(languages, {
+          ...paths,
+          cacheMethod: "none",
+          workerBlobURL: false,
+          gzip: false,
+          legacyCore: false,
+          legacyLang: false,
+          errorHandler: error => {
+            handlerFailureCode = classifyWorkerFailure(error, failureStage);
+            reportFailure(handlerFailureCode);
+            if (control?.stop()) rejectHandlerFailure(new OcrError(handlerFailureCode));
+          },
+          logger: progress => {
+            if (progress?.status === "loading tesseract core" || progress?.status === "initializing tesseract") failureStage = "CORE";
+            else if (progress?.status === "loading language traineddata") failureStage = "LANGUAGE";
+            else if (progress?.status === "initializing api") failureStage = "WORKER_INIT";
+          }
+        });
+        reportAttempt(control);
+        return await Promise.race([control.promise, handlerFailure]);
+      } catch (error) {
+        lastError = new OcrError(handlerFailureCode || classifyWorkerFailure(error, failureStage));
+        reportFailure(lastError.code);
+        const safeToRetry = !control?.hasWorker() || control.stop();
+        if (attempt > 0 || !safeToRetry || !RETRYABLE_WORKER_CODES.has(lastError.code)) throw lastError;
+      }
+    }
+    throw lastError;
+  }
+
   function resolveLocalAssetUrls(baseURI = document.baseURI, currentOrigin = location.origin) {
     const workerPath = new URL("./js/ocr-worker-bootstrap.js", baseURI);
     const corePath = new URL("./vendor/tesseract/core/", baseURI);
@@ -280,6 +371,7 @@ window.AssetVisionOcr = (() => {
   function runCommonOcr(image, {profile = {ocrProfile: "sbi_ideco"}, languageMode = "jpn", timeoutMs = OCR_TIMEOUT_MS, regions = null} = {}) {
     const requestVersion = ++executionVersion;
     let delayedWorkerCleanup = Promise.resolve();
+    let stoppedPendingWorker = false;
     const previousWorker = activeWorker;
     activeWorker = null;
     if (previousWorker) void terminateWorker(previousWorker);
@@ -294,25 +386,25 @@ window.AssetVisionOcr = (() => {
       let worker = null;
       let saisonCanvases = null;
       let executionFinished = false;
-      let failureStage = "WORKER_INIT";
-      const workerPromise = Promise.resolve().then(() => window.Tesseract.createWorker(languages, 1, {
-        ...paths,
-        cacheMethod: "none",
-        workerBlobURL: false,
-        gzip: false,
-        legacyCore: false,
-        legacyLang: false,
-        logger: progress => {
-          if (progress?.status === "loading tesseract core" || progress?.status === "initializing tesseract") failureStage = "CORE";
-          else if (progress?.status === "loading language traineddata") failureStage = "LANGUAGE";
-          else if (progress?.status === "initializing api") failureStage = "WORKER_INIT";
-        }
-      })).catch(() => { throw new OcrError(failureStage); });
+      let reportedWorkerFailure = null;
+      let currentWorkerAttempt = null;
+      const workerPromise = Promise.resolve().then(() => createWorkerWithRetry(languages, paths, {
+        reportFailure: code => { reportedWorkerFailure = code; },
+        reportAttempt: control => { currentWorkerAttempt = control; }
+      }));
       delayedWorkerCleanup = workerPromise.then(async created => {
         if (executionFinished || requestVersion !== executionVersion) await terminateWorker(created);
       }, () => {});
       try {
-        worker = await Promise.race([workerPromise, timeout.promise]);
+        try {
+          worker = await Promise.race([workerPromise, timeout.promise]);
+        } catch (error) {
+          if (error?.message === "OCR_TIMEOUT" || error?.message === "TIMEOUT") {
+            stoppedPendingWorker = Boolean(currentWorkerAttempt?.stop());
+            if (reportedWorkerFailure) throw new OcrError(reportedWorkerFailure);
+          }
+          throw error;
+        }
         if (requestVersion !== executionVersion) return {status: "stale", baseDate: null, amount: null};
         activeWorker = worker;
         if (profile.ocrProfile === "saison_nisa") {
@@ -367,7 +459,7 @@ window.AssetVisionOcr = (() => {
         await terminateWorker(worker);
       }
     }).catch(error => { throw new OcrError(publicErrorCode(error)); });
-    serialExecution = task.catch(() => {}).then(() => delayedWorkerCleanup.catch(() => {}));
+    serialExecution = task.catch(() => {}).then(() => stoppedPendingWorker ? undefined : delayedWorkerCleanup.catch(() => {}));
     return task;
   }
 
@@ -395,6 +487,7 @@ window.AssetVisionOcr = (() => {
     resolveLocalAssetUrls,
     normalizeLanguages,
     publicErrorCode,
+    classifyWorkerFailure,
     cancelActiveOcr,
     runCommonOcr,
     extractOcrValues,
